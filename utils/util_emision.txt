@@ -1,0 +1,660 @@
+import xml.etree.ElementTree as ET
+from pymysql import connect
+import xmltodict
+import requests
+from pymongo import MongoClient
+from typing import Tuple, Optional, Union
+from utils.util_dependencies import get_config_var
+import re
+from datetime import datetime
+
+
+def procesa_xml_v1(xml_body: str, conn_mysql: connect, conn_mongo: MongoClient) -> Tuple[str, str]:
+    mapping = obtiene_mapping("bidgroup", conn_mongo)
+    datos_xml_body = procesa_xml_entrada(xml_body)
+
+    xml_root = None
+    mapping_complemento = obtiene_mapping_complemento(mapping, 'CFDI_40_API')
+    for key, map_items in mapping_complemento.items():
+        if key == 'CONCEPTO':
+            datos_conceptos = []
+            if isinstance(datos_xml_body['FactDocMX']['Conceptos']['Concepto'], dict):
+                datos_xml_body['FactDocMX']['Conceptos']['Concepto'] = [
+                    datos_xml_body['FactDocMX']['Conceptos']['Concepto']]
+
+            for concepto in datos_xml_body['FactDocMX']['Conceptos']['Concepto']:
+                xml_root_c = None
+                xml_root_c = extrae_info(mapping_complemento["CONCEPTO"], concepto, xml_root_c)
+                if "Opciones" in concepto and isinstance(concepto["Opciones"], dict) and concepto["Opciones"].get(
+                        "InformacionAduanera", None):
+                    if isinstance(concepto["Opciones"]["InformacionAduanera"], dict):
+                        concepto["Opciones"]["InformacionAduanera"] = [concepto["Opciones"]["InformacionAduanera"]]
+
+                    for pedimento in concepto["Opciones"]["InformacionAduanera"]:
+                        nodo_aduana = ET.Element("aduana")
+                        nodo_aduana.set("numeroPedimento", agregar_espacio_extra(pedimento["NumeroDePedimento"]))
+                        xml_root_c.find("conceptos").append(nodo_aduana)
+                        flex_lines_pedimento = genera_flex_line_pedimento(pedimento)
+                        for f in flex_lines_pedimento:
+                            xml_root_c.find("conceptos").append(f)
+
+                datos_conceptos.append(xml_root_c)
+
+            for concepto in datos_conceptos:
+                xml_root.find("comprobante").append(concepto.find("conceptos"))
+
+        elif key == "RELACIONADO":
+            if datos_xml_body['FactDocMX'].get("CfdiRelacionados", None):
+                datos_cfdirel = []
+                if isinstance(datos_xml_body['FactDocMX']["CfdiRelacionados"]["CfdiRelacionado"], dict):
+                    datos_xml_body['FactDocMX']["CfdiRelacionados"]["CfdiRelacionado"] = [
+                        datos_xml_body['FactDocMX']["CfdiRelacionados"]["CfdiRelacionado"]]
+
+                for cfdirel in datos_xml_body['FactDocMX']["CfdiRelacionados"]["CfdiRelacionado"]:
+                    nodo_cfdirel = ET.Element("cfdiRel")
+                    nodo_cfdirel.set("tipoRelacion", cfdirel["TipoRelacion"])
+                    nodo_cfdirel.set("uuidRelacionado", cfdirel["UUID"])
+
+                    datos_cfdirel.append(nodo_cfdirel)
+
+                for cfdirel in datos_cfdirel:
+                    xml_root.find("comprobante").append(cfdirel)
+        else:
+            xml_root = extrae_info(map_items, datos_xml_body, xml_root)
+
+    xml_root = xml_root.find("comprobante")
+    tipo_comprobante = xml_root.get("tipoComprobante")
+    xml_root, id_ticket = acompleta_datos(xml_root, conn_mysql)
+
+    # COMPLEMENTO
+    complemento = datos_xml_body["FactDocMX"].get("Complementos", None)
+    if complemento and tipo_comprobante == "PAGO":
+        root_complemento = genera_complemento_pago(xml_body)
+        xml_root.append(root_complemento)
+
+    xml_root = agregar_atributo_si_existe(xml_root, "base", "impuesto", "002")
+    xml_root = agregar_atributo_si_existe(xml_root, "base_dr", "impuesto_dr", "002")
+
+    return ET.tostring(xml_root, encoding='utf-8', xml_declaration=True), id_ticket
+
+
+def obtiene_mapping(cliente: str, conn_mongo: MongoClient) -> dict:
+    db = conn_mongo[cliente]
+    collection = db["cu_config"]
+    res = collection.find_one({"propiedad": "emision_cfdi40_api"}, {"_id": 0, "mapping": 1})
+    if res and isinstance(res, dict):
+        return res["mapping"]
+    raise Exception("MAPPING NO CONFIGURADO PARA EMISION CFDI.")
+
+
+def procesa_xml_entrada(xml_body: str) -> dict:
+    datos_raw = xmltodict.parse(xml_body)
+    datos_raw = limpia_dict(datos_raw, 'fx:')
+    return datos_raw
+
+
+def limpia_dict(d, substring) -> Union[dict, list]:
+    if isinstance(d, dict):
+        new_dict = {}
+        for k, v in d.items():
+            # Remover el `@` del prefijo si existe
+            if k.startswith('@'):
+                k = k[1:]
+            # Reemplazar el substring en la clave si existe
+            if substring in k:
+                k = k.replace(substring, '')
+            # Aplicar la función recursivamente
+            new_dict[k] = limpia_dict(v, substring)
+        return new_dict
+    elif isinstance(d, list):
+        # Aplicar la función a cada elemento de la lista
+        return [limpia_dict(item, substring) for item in d]
+    else:
+        return d
+
+
+def obtiene_mapping_complemento(mapping: dict, tipo_complemento: str) -> dict:
+    mapping_complemento = {}
+    for k, v in mapping.items():
+        if v[0]['complemento'] == tipo_complemento:
+            mapping_complemento[k] = v
+            continue
+
+    return mapping_complemento
+
+
+def extrae_info(map_atributos: list, datos_raw: dict, xml_root: Union[ET.Element, None]) -> ET.Element:
+    for map_atributo in map_atributos:
+        cadena_atributo = map_atributo["nodo_origen"] + "," + map_atributo["atributo_origen"] if map_atributo[
+            "nodo_origen"] else map_atributo["atributo_origen"]
+        valor_atributo = get_nested_value(datos_raw, cadena_atributo)
+        if valor_atributo:
+            xml_root = funcion_xml(map_atributo["nodo_destino"], map_atributo["atributo_destino"], valor_atributo,
+                                   xml_root)
+
+    return xml_root
+
+
+def get_nested_value(d, keys) -> str:
+    if isinstance(keys, str):
+        keys = keys.split(',')
+
+    current_value = d
+    for key in keys:
+        if isinstance(current_value, dict) and key in current_value:
+            current_value = current_value[key]
+        else:
+            return ""  # Devuelve cadena vacía si alguna llave no existe
+
+    return current_value
+
+
+def funcion_xml(nodo, llave, valor, root=None) -> ET.Element:
+    """
+    Construye un XML dinámico basado en la entrada de nodos, llaves y valores.
+
+    Parámetros:
+        nodo (str): Cadena que representa la jerarquía de nodos (ej: "comprobante/emisor")
+        llave (str): Nombre del atributo a agregar
+        valor (str): Valor del atributo a agregar
+        root (ET.Element): Nodo raíz del XML. Si es None, se crea uno nuevo
+
+    Retorna:
+        ET.Element: Nodo raíz del XML construido.
+    """
+    # Si no existe un nodo raíz, lo creamos
+    if root is None:
+        root = ET.Element("root")  # Nodo raíz temporal
+
+    # Dividimos la cadena de nodos en partes
+    partes = nodo.split('/')
+    current_node = root
+
+    # Iteramos sobre cada parte del nodo
+    for parte in partes:
+        # Buscamos si el nodo ya existe
+        found = current_node.find(parte)
+        if found is None:
+            # Si no existe, lo creamos
+            new_node = ET.SubElement(current_node, parte)
+            current_node = new_node
+        else:
+            # Si existe, lo usamos
+            current_node = found
+
+    # Agregamos el atributo al nodo final
+    current_node.set(llave, valor)
+
+    return root
+
+
+def acompleta_datos(root: ET.Element, conn_mysql: connect) -> Tuple[ET.Element, str]:
+    entidades = obtiene_entidades(get_config_var("bidgroup", "BIDGROUPDOVELADB"), conn_mysql)
+    tipo_documento_dovela = {
+        "I": "1",
+        "E": "2",
+        "P": "9",
+        "N": "10",
+        "T": "11",
+        'FACTURA': "I",
+        "NOTA_DE_CREDITO": "E",
+        "PAGO": "P"
+    }
+    # #COMPROBANTE
+    tipo_comprobate = root.get("tipoComprobante")
+    # if not "formaPago" in root.attrib.keys() and tipo_comprobate in ["I", "E"]:
+    #     root.set("formaPago", "99")
+
+    # if not "tipoCambio" in root.attrib.keys() and tipo_comprobate in ["I", "E"]:
+    #     root.set("tipoCambio", "1")
+    root.set('tipoComprobante', tipo_documento_dovela.get(tipo_comprobate))
+    root.set("tipoDocumento", tipo_documento_dovela.get(root.get("tipoComprobante")))
+    # TEST #
+    root.set('serie', root.get("tipoComprobante"))
+    # TEST #
+
+    # #EMISOR
+    emisor = root.find("emisor")
+    emisor.set("idEmisorSto", obtiene_valor_entidad(emisor.get("rfc"), entidades, "id_entidad"))
+    emisor.set("idEmisorErp", obtiene_valor_entidad(emisor.get("rfc"), entidades, "numero_entidad"))
+    emisor.set("nombre", obtiene_valor_entidad(emisor.get("rfc"), entidades, "entidad"))
+
+    # #SUCURSAL
+    sucursal = ET.Element("sucursal")
+    sucursal.attrib = obtiene_datos_sucursal(emisor.get("rfc"), entidades)
+    root.insert(1, sucursal)
+
+    # #RECEPTOR
+    receptor = root.find("receptor")
+    receptor.set("idReceptorSto", "1")
+    receptor.set("idReceptorErp", "1")
+    # receptor.set("email", obtener_valor_anidado(input_json, ["correo", "para"]))
+    receptor.set("estatusRegistro", "1")
+    # uso = receptor.get("usoCfdi")
+    # if not uso:
+    #     receptor.set("usoCfdi", "G03")
+
+    # #FLEX HEADERS
+    nodo_flex = ET.Element("flexHeaders")
+    emisor = root.find("emisor")
+    receptor = root.find("receptor")
+    sys_time = ""
+    if receptor.get("rfc") in ["XEXX010101000", "XAXX010101000"]:
+        sys_time = datetime.now().strftime("%Y%m%d%H%M%S")
+    id_ticket = f'{emisor.get("rfc")}{receptor.get("rfc")}{root.get("serie", default="")}{root.get("folio")}{sys_time}'
+    nodo_flex.attrib = {"clave": "Transaction", "nombre": "Transaction",
+                        "valor": id_ticket}
+    root.insert(3, nodo_flex)
+
+    # # TEST #
+    # nodo_flex = ET.Element("flexHeaders")
+    # nodo_flex.attrib = {"clave": "REPROCESAR", "nombre": "REPROCESAR", "valor": "Y"}
+    # root.insert(3, nodo_flex)
+    # # TEST #
+
+    # #TIPO OPERACION
+    tipo_operacion = ET.Element("tipoOperacion")
+    tipo_operacion.text = "sincrono"
+    root.append(tipo_operacion)
+
+    return root, id_ticket
+
+
+def obtiene_entidades(bd: str, conn_mysql: connect) -> Union[tuple, None]:
+    with conn_mysql.cursor() as crs:
+        crs.execute(f"select * from {bd}.c_entidades where estatus = 1;")
+        res = crs.fetchall()
+    if res:
+        return res
+    return None
+
+
+def obtiene_valor_entidad(rfc: str, entidades: tuple, campo: str) -> str:
+    """
+    Obtiene un valor específico de una entidad que coincide con el RFC y tiene id_tipo_entidad == 1.
+
+    Parámetros:
+        rfc (str): RFC de la entidad a buscar
+        entidades (list): Lista de diccionarios que representan las entidades
+        campo (str): Nombre del campo que se desea obtener (ej: "id_entidad", "entidad", "numero_entidad")
+
+    Retorna:
+        str: Valor del campo solicitado, o una cadena vacía si no se encuentra la entidad.
+    """
+    for entidad in entidades:
+        if entidad.get("rfc", None) == rfc and entidad.get("id_tipo_entidad", None) == 1:
+            return str(entidad.get(campo, ""))
+    return ""
+
+
+def obtiene_datos_sucursal(rfc: str, entidades: tuple):
+    cols_sucursal = {
+        'calle': 'calle',
+        'codigo_postal': 'codigoPostal',
+        'colonia': 'colonia',
+        'estado': 'estado',
+        'estatus': 'estatusRegistro',
+        'numero_entidad': 'idEmisorErp',
+        'id_entidad_padre': 'idEntidadPadre',
+        'id_entidad': 'idEmisorSto',
+        'id_tipo_entidad': 'idTipoEmisor',
+        'localidad': 'localidad',
+        'municipio': 'municipio',
+        'entidad': 'nombre',
+        'numero_interior': 'numeroInterior',
+        'numero_exterior': 'numeroExterior',
+        'pais': 'pais',
+        'referencia': 'referencia',
+        'rfc': 'rfc',
+        'id_regimen': 'regimenFiscal',
+        "email": "email"
+    }
+    datos_sucursal = dict()
+    for entidad in entidades:
+        if entidad.get("rfc", None) == rfc and entidad.get("id_tipo_entidad", None) == 1:
+            for k, v in entidad.items():
+                if k in cols_sucursal:
+                    datos_sucursal[cols_sucursal[k]] = str(v)
+            break
+    return datos_sucursal
+
+
+def genera_complemento_pago(xml_body: str) -> ET.Element:
+    ET.register_namespace("fx", "http://www.fact.com.mx/schema/fx")
+    namespaces = {"fx": "http://www.fact.com.mx/schema/fx"}
+    root = ET.fromstring(xml_body)
+    complemento = root.find('fx:Complementos', namespaces)
+    root_complemento = ET.Element("complemento")
+    for hijo in complemento:
+        root_complemento = procesa_complemento(hijo, root_complemento, "pago20")
+
+        root_complemento = reestrucura_xml_agrega("Pago", "Documentos_relacionados", "DoctoRelacionado",
+                                                  root_complemento)
+        root_complemento = renombrar_etiqueta("DoctoRelacionado", "Documento_relacionado", root_complemento)
+        root_complemento = renombrar_etiqueta("ImpuestosDR", "Impuesto_DR", root_complemento)
+        root_complemento = renombrar_etiqueta("RetencionesDR", "Retenciones_DR", root_complemento)
+        root_complemento = renombrar_etiqueta("RetencionDR", "Retencion_DR", root_complemento)
+        root_complemento = renombrar_etiqueta("TrasladosDR", "Traslados_DR", root_complemento)
+        root_complemento = renombrar_etiqueta("TrasladoDR", "Traslado_DR", root_complemento)
+        root_complemento = renombrar_etiqueta("ImpuestosP", "Impuestos", root_complemento)
+        root_complemento = renombrar_etiqueta("RetencionesP", "Retenidos", root_complemento)
+        root_complemento = renombrar_etiqueta("RetencionP", "Retenido", root_complemento)
+        root_complemento = renombrar_etiqueta("TrasladosP", "Trasladados", root_complemento)
+        root_complemento = renombrar_etiqueta("TrasladoP", "Trasladado", root_complemento)
+
+    return root_complemento
+
+
+def procesa_complemento(elemento_origen, elemento_destino, tipo_complemento) -> ET.Element:
+    """
+    Función recursiva para recorrer un XML y copiar su estructura,
+    pero convirtiendo los nombres de los nodos y atributos a minúsculas.
+    """
+    # Convertir el nombre del nodo a minúsculas
+    nuevo_elemento = ET.SubElement(elemento_destino, quita_namespace(elemento_origen.tag))
+
+    # Convertir los atributos a minúsculas y copiarlos
+    nuevo_elemento.attrib = genera_attribs_complemento(elemento_origen.attrib, tipo_complemento)
+
+    # Si el nodo tiene texto, mantenerlo intacto
+    if elemento_origen.text and elemento_origen.text.strip():
+        nuevo_elemento.text = elemento_origen.text
+
+    # Recorrer los hijos recursivamente
+    for hijo in elemento_origen:
+        procesa_complemento(hijo, nuevo_elemento, tipo_complemento)
+
+    return elemento_destino
+
+
+def quita_namespace(cadena: str) -> str:
+    if "}" in cadena:
+        cadena = cadena.split('}')[-1]
+    return cadena
+
+
+def genera_attribs_complemento(attribs, tipo_complemento) -> dict:
+    atributos_salida = {}
+    atributos_exclusion = [
+        "schemaLocation", "certificado", "noCertificado", "version", "Version"
+    ]
+
+    atributos_cambio_nombre = {
+        "cce20": {
+            "certificado_origen": "num_certificado_origen",
+            "tipo_cambio_usd": "tipo_cambio_USD",
+            "total_usd": "total_USD",
+            "num_reg_id_trib": "NumRegIdTrib",
+        },
+        "pago20": {
+            "cta_beneficiario": "ctaBeneficiario",
+            "forma_de_pago_p": "forma_pago",
+            "moneda_p": "monedap",
+            "tipo_cambio_p": "tipo_cambiop",
+            "rfc_emisor_cta_ben": "rfcEmisorCtaBen",
+            "base_p": "base",
+            "importe_p": "importe",
+            "impuesto_p": "impuesto",
+            "tasa_ocuota_p": "tasa_o_cuota",
+            "tipo_factor_p": "tipo_factor",
+            "tasa_ocuota_dr": "tasa_o_cuota_dr"
+        }
+    }
+    for k, v in attribs.items():
+        if convertir_a_snake_case(quita_namespace(k)) in atributos_exclusion:
+            continue
+        elif convertir_a_snake_case(quita_namespace(k)) in atributos_cambio_nombre[tipo_complemento]:
+            atributos_salida[atributos_cambio_nombre[tipo_complemento][convertir_a_snake_case(quita_namespace(k))]] = v
+        else:
+            atributos_salida[convertir_a_snake_case(quita_namespace(k))] = v
+
+    return atributos_salida
+
+
+def convertir_a_snake_case(cadena) -> str:
+    """
+    Convierte una cadena en formato CamelCase o similar a snake_case,
+    respetando las palabras especiales ["IVA", "IEPS", "ISR"].
+
+    Args:
+        cadena (str): Cadena de entrada en formato CamelCase o similar.
+
+    Returns:
+        str: Cadena convertida a snake_case.
+    """
+    # Lista de palabras especiales que no deben ser separadas
+    palabras_especiales = ["IVA", "IEPS", "ISR"]
+
+    # Insertar un "_" antes de cada palabra especial
+    for palabra in palabras_especiales:
+        cadena = re.sub(f"({palabra})", r"_\1_", cadena)
+
+    # Insertar un "_" antes de cada letra mayúscula o número
+    cadena = re.sub(r"(?<=[a-z])([A-Z0-9])", r"_\1", cadena)
+
+    # Eliminar guiones bajos duplicados (si los hay)
+    cadena = re.sub(r"_+", "_", cadena)
+
+    # Eliminar guiones bajos al inicio o final (si los hay)
+    cadena = cadena.strip("_")
+
+    # Convertir toda la cadena a minúsculas
+    cadena = cadena.lower()
+
+    return cadena
+
+
+def reestrucura_xml_agrega(nodo_padre_general: str, nodo_nuevo_padre: str,
+                           nodo_nuevo_hijo: str, root: ET.Element) -> ET.Element:
+    """
+    Agrega un nodo padre a todos los nodos hijos especificados en un XML.
+
+    Args:
+        nodo_padre_general (str):
+        nodo_nuevo_padre (str): Nombre del nuevo nodo padre
+        nodo_nuevo_hijo (str): Nombre del nodo hijo que se envolverá con el nuevo nodo padre
+        root (ET.Element):
+
+    Returns:
+        str: Cadena XML modificada.
+    """
+    for nodo_padre_gral in root.findall(f".//{nodo_padre_general}"):
+        # Buscar todos los nodos hijos que coincidan con el nombre especificado dentro de <Pago>
+        hijos = nodo_padre_gral.findall(f".//{nodo_nuevo_hijo}")
+
+        # Si hay nodos hijos, crear un nuevo nodo padre y moverlos a él
+        if hijos:
+            # Crear el nuevo nodo padre
+            nuevo_padre = ET.Element(nodo_nuevo_padre)
+
+            # Insertar el nuevo nodo padre antes del primer nodo hijo
+            primer_hijo_index = list(nodo_padre_gral).index(hijos[0])
+            nodo_padre_gral.insert(primer_hijo_index, nuevo_padre)
+
+            # Mover todos los nodos hijos al nuevo nodo padre
+            for hijo in hijos:
+                nuevo_padre.append(hijo)
+                nodo_padre_gral.remove(hijo)
+
+    # Regresa el root
+    return root
+
+
+def renombrar_etiqueta(etiqueta_original: str, etiqueta_nueva: str, root: ET.Element) -> ET.Element:
+    """
+    Renombra una etiqueta en un XML.
+
+    Args:
+        etiqueta_original (str): Nombre de la etiqueta que se desea renombrar
+        etiqueta_nueva (str): Nuevo nombre de la etiqueta
+        root (ET.Element):
+
+    Returns:
+        str: Cadena XML modificada.
+    """
+    # Buscar todos los nodos con la etiqueta original
+    for elemento in root.findall(f".//{etiqueta_original}"):
+        # Renombrar la etiqueta
+        elemento.tag = etiqueta_nueva
+
+    # Convertir el árbol XML modificado a una cadena
+    return root
+
+
+def agregar_atributo_si_existe(xml_root: ET.Element, atributo_buscado: str,
+                               nuevo_atributo: str, valor_nuevo_atributo: str) -> ET.Element:
+    """
+    Busca un atributo en toda la estructura de un XML y, si lo encuentra,
+    agrega un nuevo atributo con su valor dentro de ese nodo.
+
+    :param xml_root:
+    :param atributo_buscado: Nombre del atributo que se busca
+    :param nuevo_atributo: Nombre del nuevo atributo a agregar
+    :param valor_nuevo_atributo: Valor del nuevo atributo
+    :return: Cadena de texto del XML modificado
+    """
+
+    # Función recursiva para buscar el atributo en todos los nodos
+    def buscar_y_agregar(nodo):
+        # Verificar si el nodo tiene el atributo buscado
+        if atributo_buscado in nodo.attrib:
+            # Agregar el nuevo atributo con su valor
+            nodo.set(nuevo_atributo, valor_nuevo_atributo)
+
+        # Recorrer todos los hijos del nodo
+        for hijo in nodo:
+            buscar_y_agregar(hijo)
+
+    # Llamar a la función recursiva desde la raíz
+    buscar_y_agregar(xml_root)
+
+    # Convertir el XML modificado de nuevo a una cadena de texto
+    return xml_root
+
+
+def enviar_peticion_xml(endpoint: str, mensaje_xml: str,
+                        id_ticket: str, cliente: str, conn_mongo: MongoClient) -> Tuple[str, str]:
+    """
+    Envía una petición HTTP POST con un payload en formato XML.
+
+    Args:
+        endpoint (str): URL del servicio al que se enviará la petición
+        mensaje_xml (str): Cuerpo de la petición en formato XML
+        endpoint_archivos (str): URL base para generar las URL de archivos (XML y PDF)
+        id_ticket (str): Identificador del ticket para recuperar datos de MongoDB
+        cliente (str): Identificador del cliente
+        conn_mongo (MongoClient)
+
+    Returns:
+        Tuple[dict, str]: Respuesta de la petición y un mensaje descriptivo.
+    """
+    headers = {"Content-Type": "application/xml"}
+    response_timbrado = requests.post(endpoint, headers=headers, data=mensaje_xml)
+    if response_timbrado.status_code != 200:
+        return response_timbrado.text, "error_api_timbrado"
+        # return crear_respuesta_error(response_timbrado.text), "error_api_timbrado"
+
+    datos_timbrado = xmltodict.parse(response_timbrado.text)
+    datos_timbrado = datos_timbrado.get("RepuestaAPIRest", datos_timbrado)
+    if datos_timbrado.get("codigo") == "10":
+        return response_timbrado.text, datos_timbrado.get("uuid", "")
+        # return crear_respuesta_exitosa(datos_timbrado, endpoint_archivos), ", ".join(["Documento timbrado con éxito",
+        #                                                                               datos_timbrado.get("uuid", "")])
+
+    if "fue procesado con anterioridad" in datos_timbrado.get("mensaje", ""):
+        return manejar_respuesta_anterior(datos_timbrado, mensaje_xml, endpoint, id_ticket, cliente,
+                                          conn_mongo)
+
+    return response_timbrado.text, datos_timbrado.get("mensaje")
+    # return crear_respuesta_error(datos_timbrado.get("mensaje")), datos_timbrado.get("mensaje")
+
+
+def manejar_respuesta_anterior(
+        datos_timbrado: dict,
+        mensaje_xml: str,
+        endpoint: str,
+        id_ticket: str,
+        cliente: str,
+        conn_mongo: MongoClient
+) -> Tuple[str, str]:
+    """
+    Maneja la respuesta cuando el documento ya fue procesado anteriormente.
+
+    Args:
+        datos_timbrado (dict): Datos del timbrado
+        mensaje_xml (str): Cuerpo de la petición en formato XML
+        endpoint (str): URL del servicio
+        endpoint_archivos (str): URL base para generar las URLs de archivos
+        id_ticket (str): Identificador del ticket
+        cliente (str): Identificador del cliente
+        conn_mongo (MongoClient):
+
+    Returns:
+        Tuple[str, str]: Respuesta y mensaje descriptivo.
+    """
+    response_anterior = recupera_response_mongo(id_ticket, cliente, conn_mongo)
+    response_d = xmltodict.parse(response_anterior)
+
+    if isinstance(response_d, dict) and response_d["RepuestaAPIRest"].get("codigo") == "10":
+        return response_anterior, ", ".join([datos_timbrado.get("mensaje", ""), "Se recupera response timbrado"])
+        # return response_anterior, ", ".join([datos_timbrado.get("mensaje", ""), "Se recupera response timbrado"])
+
+    if isinstance(response_d, dict) and response_d["RepuestaAPIRest"].get("codigo") == "1":
+        xml_reprocesa = agrega_flex_reprocesa(mensaje_xml)
+        return enviar_peticion_xml(endpoint, xml_reprocesa, id_ticket, cliente, conn_mongo)
+
+    # return datos_timbrado, datos_timbrado.get("mensaje", "")
+    # crear_respuesta_error(datos_timbrado.get("mensaje", "")), datos_timbrado.get("mensaje", "")
+
+
+def recupera_response_mongo(id_ticket: str, cliente: str, conn: MongoClient) -> str:
+    db = conn[cliente]
+    collection = db["cu"]
+    res = collection.find_one({"_id": id_ticket}, {"_id": 0, "fecha_procesamiento": 0, "input_payload": 0})
+    if res:
+        return res["response"]
+
+
+def agrega_flex_reprocesa(mensaje_xml: str) -> str:
+    tree = ET.ElementTree(ET.fromstring(mensaje_xml))
+    root = tree.getroot()
+    nodo_flex = ET.Element("flexHeaders")
+    nodo_flex.attrib = {"clave": "REPROCESAR", "nombre": "REPROCESAR", "valor": "Y"}
+    root.insert(3, nodo_flex)
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def guarda_response_mongo(response: str, id_ticket: str, cliente: str, conn: MongoClient, payload: str) -> None:
+    insert_mongo = {}
+    db = conn[cliente]
+    collection = db["cu"]
+    insert_mongo["_id"] = id_ticket
+    insert_mongo["fecha_procesamiento"] = datetime.now()
+    insert_mongo["input_payload"] = payload
+    insert_mongo["response"] = response
+    _ = collection.update_one({"_id": id_ticket}, {'$set': insert_mongo}, upsert=True)
+
+
+def genera_flex_line_pedimento(informacion_aduanera: dict):
+    flex_lines = []
+    map_flex_pedimento = {
+        "fechapedimento": "FechaDePedimento",
+        "aduana": "Aduana"
+    }
+    for clave, valor in map_flex_pedimento.items():
+        nodo_flex = ET.Element("flexLines")
+        nodo_flex.attrib = {"clave": clave, "nombre": clave, "valor": informacion_aduanera.get(valor, ".")}
+        flex_lines.append(nodo_flex)
+    return flex_lines
+
+
+def agregar_espacio_extra(cadena):
+    """
+    Agrega un espacio adicional a cada espacio simple en la cadena,
+    pero no agrega más espacios si ya hay un doble espacio.
+
+    :param cadena: Cadena de texto a procesar.
+    :return: Cadena con espacios adicionales.
+    """
+    # Reemplazar espacios simples por dobles, pero no afectar espacios dobles o más
+    return re.sub(r'(?<! ) (?! )', '  ', cadena)

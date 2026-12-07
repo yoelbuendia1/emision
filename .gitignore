@@ -1,0 +1,22 @@
+.venv
+__pycache__
+docs
+env
+logs
+config.ini
+ej.xml
+map.json
+PAG_BN_AT04_2511190000208_ENV 1.xml
+REFAC_PLAN_EMISION_INTEGRAL.md
+test_cartaporte_script.py
+Doc_endpoints_emision.md
+REFACTORIZACION_RESUMEN.md
+egreso_nota_credito_ej.xml
+egresosos_ej.xml
+ingreso.ej.xml
+ingresos_not_debito.xml
+pago_ej.xml 
+dovela.xml
+xml_entrada.xml
+.env
+test_venv/

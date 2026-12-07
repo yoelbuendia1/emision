@@ -1,0 +1,18 @@
+name: api_emision_llano
+services:
+  dovela_api:
+    build: .
+    ports:
+      - 8098:8098
+    volumes:
+      - .:/dovela_emision_api
+      - /srv/NFS:/NFS
+    environment:
+      - TZ=America/Mexico_City
+      - DEFAULT_CLIENTE=llano_dla_torre
+    networks:
+      - app_net
+
+networks:
+  app_net:
+    driver: bridge

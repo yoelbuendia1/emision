@@ -1,0 +1,25 @@
+name: api_emision_llano
+services:
+  dovela_api:
+    build: .
+    command: uvicorn main:app --host 0.0.0.0 --port 8098 --workers 3 --proxy-headers --forwarded-allow-ips=10.20.120.10 --timeout-keep-alive 5
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    ports:
+      - 8098:8098
+    volumes:
+      - .:/dovela_emision_api
+      - /srv/NFS:/NFS
+    environment:
+      - TZ=America/Mexico_City
+      - DEFAULT_CLIENTE=llano_dla_torre
+    networks:
+      - app_net
+
+networks:
+  app_net:
+    driver: bridge

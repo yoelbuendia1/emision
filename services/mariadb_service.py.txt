@@ -1,0 +1,47 @@
+import os
+import pymysql
+from dotenv import load_dotenv
+from typing import Optional
+
+# Cargar variables de entorno del archivo .env
+load_dotenv()
+
+class MariaDBError(Exception):
+    """Excepción base para errores de MariaDB."""
+    pass
+
+class MariaDBService:
+    """Servicio para gestionar la conexión a MariaDB."""
+    
+    def __init__(self):
+        self.host = os.getenv("MARIADB_HOST", "localhost")
+        self.port = int(os.getenv("MARIADB_PORT", 3306))
+        self.user = os.getenv("MARIADB_USER", "root")
+        self.password = os.getenv("MARIADB_PASSWORD", "")
+        self.database = os.getenv("MARIADB_DATABASE", "")
+        self.charset = os.getenv("MARIADB_CHARSET", "utf8mb4")
+
+    def get_connection(self) -> pymysql.Connection:
+        """
+        Crea y retorna una nueva conexión a MariaDB.
+        """
+        try:
+            connection = pymysql.connect(
+                host=self.host,
+                port=self.port,
+                user=self.user,
+                password=self.password,
+                database=self.database,
+                charset=self.charset,
+                cursorclass=pymysql.cursors.DictCursor
+            )
+            return connection
+        except pymysql.MySQLError as e:
+            raise MariaDBError(f"Error al conectar a MariaDB: {str(e)}")
+
+# Instancia global del servicio
+mariadb_service = MariaDBService()
+
+def get_mariadb_connection():
+    """Función de utilidad para obtener una conexión rápida."""
+    return mariadb_service.get_connection()
